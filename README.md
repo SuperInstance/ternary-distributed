@@ -1,40 +1,20 @@
 # Ternary Distributed — Consensus, Gossip, and Synchronization over {−1, 0, +1}
 
-**Ternary Distributed** provides distributed systems primitives — node management, gossip propagation, vector clocks, partition detection, Paxos-like consensus, and anti-entropy synchronization — built natively on the ternary value space **T = {−1, 0, +1}**. Every node holds a ternary state, every protocol operates on trits, and every consensus decision is a ternary vote.
+**Ternary Distributed** provides distributed systems primitives — node management, gossip propagation, vector clocks, partition detection, single-decree Paxos rules, and anti-entropy synchronization — built natively on the ternary value space **T = {−1, 0, +1}**. Every node holds a ternary state, every protocol operates on trits, and every consensus decision is a ternary vote.
 
 ## Why It Matters
 
 Standard distributed systems encode three-valued states (accept/reject/abstain, leader/follower/candidate, healthy/degraded/failed) into binary pairs or enums — an impedance mismatch that wastes bits and complicates wire protocols. Ternary distributed primitives eliminate this mismatch: three states are native, not emulated.
 
-Beyond convenience, ternary consensus offers **mathematical advantages**:
-
-- **Byzantine bounds:** In GF(3), the Byzantine agreement lower bound is tighter. With ternary votes, the number of loyal nodes needed is 3f + 1 (same as binary), but the information density per round is log₂(3) ≈ 1.585× higher.
-- **Quorum arithmetic:** Ternary quorum uses Σ(votes) ∈ {−q, ..., +q} rather than counting booleans. The sign and magnitude of the sum carry information about agreement strength, not just its direction.
-- **Convergence:** Gossip with the dominant-trit rule converges in O(log N) rounds for N nodes, matching the binary epidemic bound, but with three-way agreement semantics.
+These are in-memory models for study and simulation. Nothing is sent over a network.
 
 ## How It Works
 
 ### Gossip Protocol (Epidemic Dissemination)
 
-Each round, every node examines its peers' states and adopts the **dominant non-zero trit**:
+Each round, every node merges in what its peers held at the start of the round. A state with a later vector clock replaces an earlier one, `Zero` included. States with equal or concurrent clocks are joined as `Zero < Neg < Pos`, so ties go to **Pos**. Dead nodes neither send nor receive.
 
-```
-dominant(peer_states) = Pos    if count(Pos) ≥ count(Neg) and count(Pos) > 0
-                      = Neg    if count(Neg) > count(Pos)
-                      = None   if all peers are Zero
-```
-
-Ties are broken toward **Pos** (optimistic convergence). A node only adopts a peer's state if the peer's vector clock is ≥ its own, ensuring **causal consistency** — nodes never regress to stale information.
-
-**Convergence bound:** For a fully connected cluster of N nodes where initially one node holds state s ∈ {Pos, Neg}, the expected number of rounds to convergence is:
-
-```
-E[rounds] = O(log N) + O(log(1/ε))
-```
-
-where ε is the desired probability of full convergence. This matches the classical epidemic spreading bound.
-
-**Complexity:** O(N × d) per round, where d is the average node degree. Memory: O(N) for state storage.
+`run_until_converged` returns `Some(rounds)` when nothing changes and all alive nodes agree, and `None` otherwise. Nodes agree once the peer links connect them strongly and enough rounds have run. A round costs O(N × d) clock merges for average degree d.
 
 ### Vector Clocks (Causal Ordering)
 
@@ -59,7 +39,7 @@ The vector clock defines a **partial order** on events. The dimensionality is O(
 
 ### Partition Detection (Heartbeat Liveness)
 
-Each node sends a heartbeat every round. The detector marks a node as partitioned if:
+Call `heartbeat` for each node you hear from. The detector marks a node as partitioned if:
 
 ```
 current_round − last_seen[node] > timeout_rounds
@@ -71,46 +51,17 @@ A **quorum** exists when more than half the nodes are alive (`alive > N/2`, the 
 
 ### Consensus Protocol (Simplified Paxos)
 
-The consensus follows a three-phase Paxos flow adapted for ternary votes:
+Single-decree Paxos rules applied to one in-memory table; the caller plays every role.
 
-**Phase 1 — Prepare/Promise:**
-```
-Proposer → Acceptors:  PREPOSE(proposal_number n)
-Acceptors → Proposer:   PROMISE(n) [if n > highest seen]
-```
+1. `prepare` gives a proposal number.
+2. `promise` must succeed on a majority. An acceptor refuses numbers below one it has promised.
+3. `accept` must use `required_value` when there is one: the value already accepted under the highest number among those that promised.
 
-**Phase 2 — Accept:**
-```
-Proposer → Acceptors:  ACCEPT(n, value)
-Acceptors → Proposer:   ACCEPTED(n, value) [if n ≥ highest promised]
-```
-
-**Phase 3 — Decide:**
-```
-decision = sign(Σ accepted_votes)
-         = Pos     if Σ > 0
-         = Neg     if Σ < 0
-         = None    if |Σ| = 0 or no quorum
-```
-
-The ternary sum replaces the majority-counting of binary Paxos. The magnitude |Σ| indicates **agreement strength** — unanimous votes have |Σ| = quorum_size, split votes have |Σ| near 0.
-
-**Complexity:** O(N) messages per phase. O(N) to tally votes. Total: O(N) per consensus instance.
-
-**Fault tolerance:** Tolerates `f < N/2` crash failures (majority quorum, `⌊N/2⌋ + 1` accepts required to choose a value). This is the crash-fault bound; it does not tolerate Byzantine (arbitrary) faults, which would require the `f < N/3` bound and signed/validated votes that this crate does not implement.
+`decide` returns a value once a majority has accepted it under one number, and never changes afterwards. Messages, persistence, crashes and Byzantine faults are not modelled.
 
 ### Anti-Entropy Synchronization
 
-Background repair compares vector clocks between node pairs:
-
-```
-sync(A, B):
-  if VC_A → VC_B:  B adopts A's state  (B is behind)
-  if VC_B → VC_A:  A adopts B's state  (A is behind)
-  if VC_A ‖ VC_B:  adopt dominant_trit(A.state, B.state)  (concurrent)
-```
-
-**Complexity:** O(N) per sync pair (vector clock comparison + state update).
+`sync_pair` merges two nodes by the gossip rule above and shares their peer lists. It returns `None` for an unknown node. One `sync_all` pass may not bring every node into agreement.
 
 ## Quick Start
 
@@ -133,7 +84,7 @@ gossip.nodes.get_mut(&1).unwrap().set_state(Trit::Pos);
 // Run gossip until convergence
 let rounds = gossip.run_until_converged(20);
 assert!(gossip.is_converged());
-println!("Converged in {} rounds", rounds);
+println!("Converged in {} rounds", rounds.unwrap());
 
 // Consensus
 let mut cp = ConsensusProtocol::new(&[1, 2, 3, 4, 5]);
@@ -168,14 +119,12 @@ cargo add ternary-distributed
 | `VectorClock::merge()` | O(N) | Pointwise max merge |
 | `PartitionDetector::is_alive()` | O(1) | Liveness check |
 | `PartitionDetector::has_quorum()` | O(N) | Quorum verification |
-| `ConsensusProtocol::prepare/promise/accept/decide` | O(N) per phase | Paxos-like ternary consensus |
+| `ConsensusProtocol::prepare/promise/accept/decide` | O(N) | Single-decree Paxos rules |
 | `AntiEntropySync::sync_pair()` | O(N) | Pairwise state repair |
 
 ## Architecture Notes
 
-In the **SuperInstance** ecosystem, `ternary-distributed` manages fleet-wide state convergence. Drone agents report ternary health signals (Pos = optimal, Zero = degraded, Neg = failing) that propagate through the gossip mesh. The consensus protocol resolves conflicting fleet-wide decisions — deployment approvals, routing changes, emergency aborts — through ternary voting where the sign of the vote sum determines the outcome.
-
-The **γ + η = C** conservation law governs cluster state: γ (growth/convergence) increases as nodes reach agreement; η (entropy/divergence) increases when partitions or conflicts arise. C remains constant — total cluster state is conserved. A partitioned cluster has high η (divergent states) and low γ (no convergence). When the partition heals, anti-entropy sync converts η back to γ without losing C.
+In the **SuperInstance** ecosystem, `ternary-distributed` is a model of fleet-wide state convergence: health signals as trits (Pos = optimal, Zero = degraded, Neg = failing) spreading through a gossip mesh, and ternary votes on fleet-wide decisions.
 
 ## References
 
@@ -185,6 +134,10 @@ The **γ + η = C** conservation law governs cluster state: γ (growth/convergen
 4. Lynch, N. A. (1996). *Distributed Algorithms*. Morgan Kaufmann. — Comprehensive distributed systems theory.
 5. Castro, M. & Liskov, B. (2002). "Practical Byzantine Fault Tolerance and Proactive Recovery." *ACM Transactions on Computer Systems*, 20(4), 398–461. — Byzantine fault tolerance.
 6. Kleppmann, M. (2017). *Designing Data-Intensive Applications*. O'Reilly. Chapter 5: Replication. — Practical distributed systems patterns.
+
+## Version history
+
+- 0.2.0: decisions no longer change; gossip converges on concurrent states. See CHANGELOG.md and see crates.io.
 
 ## License
 

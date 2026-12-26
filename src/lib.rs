@@ -27,7 +27,7 @@
 //! gossip.nodes.get_mut(&1).unwrap().set_state(Trit::Pos);
 //!
 //! // Run gossip until convergence
-//! let _rounds = gossip.run_until_converged(20);
+//! assert!(gossip.run_until_converged(20).is_some());
 //! assert!(gossip.is_converged());
 //!
 //! // Consensus
@@ -128,12 +128,12 @@ impl TernaryNode {
     }
 }
 
-/// Gossip protocol for propagating ternary state across a cluster.
+/// Gossip in which each node keeps the causally newest state it has seen.
 ///
-/// Each round, nodes share their state with random peers. State converges
-/// using a "dominant trit" rule: if any peer has a non-zero state, the
-/// receiving node adopts the most common non-zero value (with ties broken
-/// toward Pos).
+/// A state with a later vector clock replaces an earlier one, `Zero` included.
+/// States whose clocks are equal or concurrent are joined as
+/// `Zero < Neg < Pos`, so an explicit opinion beats none and `Pos` wins a tie.
+/// Dead nodes (`is_alive == false`) neither send nor receive.
 #[derive(Debug, Clone)]
 pub struct GossipProtocol {
     pub nodes: HashMap<NodeId, TernaryNode>,
@@ -152,55 +152,49 @@ impl GossipProtocol {
         self.nodes.insert(node.id, node);
     }
 
+    /// One synchronous round: every node pulls from its peers as they were at
+    /// the start of the round. Returns how many nodes changed state or clock.
     pub fn run_round(&mut self) -> u32 {
-        let states: HashMap<NodeId, (Trit, VectorClock)> = self
+        let seen: HashMap<NodeId, (Trit, VectorClock)> = self
             .nodes
             .iter()
+            .filter(|(_, n)| n.is_alive)
             .map(|(id, n)| (*id, (n.state, n.vector_clock.clone())))
             .collect();
 
         let mut updates = 0u32;
-        let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
-
-        for node_id in &node_ids {
-            let node = self.nodes.get(node_id).unwrap();
-            let mut peer_states: Vec<Trit> = Vec::new();
-
-            for peer_id in &node.peers {
-                if let Some((state, vc)) = states.get(peer_id) {
-                    // Only adopt from peers with equal or higher vector clock
-                    if vc >= &node.vector_clock {
-                        peer_states.push(*state);
-                    }
-                }
+        for node in self.nodes.values_mut().filter(|n| n.is_alive) {
+            let mut changed = false;
+            for (state, clock) in node.peers.iter().filter_map(|p| seen.get(p)) {
+                changed |= absorb(&mut node.state, &mut node.vector_clock, *state, clock);
             }
-
-            if let Some(new_state) = dominant_trit(&peer_states) {
-                if new_state != node.state {
-                    if let Some(n) = self.nodes.get_mut(node_id) {
-                        n.state = new_state;
-                        n.vector_clock.increment(*node_id);
-                        updates += 1;
-                    }
-                }
-            }
+            updates = updates.saturating_add(u32::from(changed));
         }
 
-        self.round += 1;
+        self.round = self.round.saturating_add(1);
         updates
     }
 
-    pub fn run_until_converged(&mut self, max_rounds: u64) -> u64 {
+    /// Runs rounds until nothing changes. `Some(rounds)` if all alive nodes then
+    /// agree; `None` if they do not (the peers do not connect them) or
+    /// `max_rounds` was not enough.
+    pub fn run_until_converged(&mut self, max_rounds: u64) -> Option<u64> {
         for i in 0..max_rounds {
             if self.run_round() == 0 {
-                return i + 1;
+                return self.is_converged().then_some(i + 1);
             }
         }
-        max_rounds
+        None
     }
 
+    /// Whether all alive nodes hold the same state.
     pub fn is_converged(&self) -> bool {
-        let states: HashSet<Trit> = self.nodes.values().map(|n| n.state).collect();
+        let states: HashSet<Trit> = self
+            .nodes
+            .values()
+            .filter(|n| n.is_alive)
+            .map(|n| n.state)
+            .collect();
         states.len() <= 1
     }
 }
@@ -211,35 +205,55 @@ impl Default for GossipProtocol {
     }
 }
 
-/// Returns the dominant non-zero trit from a list. Ties broken toward Pos.
-fn dominant_trit(trits: &[Trit]) -> Option<Trit> {
-    let mut neg = 0u32;
-    let mut pos = 0u32;
-    for t in trits {
+/// Merges another `(state, clock)` into this one. Returns whether it changed.
+/// Each change raises the clock, or keeps it and raises the state's rank, so
+/// repeated merging stops.
+fn absorb(state: &mut Trit, clock: &mut VectorClock, other: Trit, seen: &VectorClock) -> bool {
+    fn rank(t: Trit) -> u8 {
         match t {
-            Trit::Neg => neg += 1,
-            Trit::Pos => pos += 1,
-            Trit::Zero => {}
+            Trit::Zero => 0,
+            Trit::Neg => 1,
+            Trit::Pos => 2,
         }
     }
-    if pos == 0 && neg == 0 {
-        return None;
+    if seen.happened_before(clock) {
+        return false;
     }
-    if pos >= neg {
-        Some(Trit::Pos)
+    if clock.happened_before(seen) {
+        *state = other;
+        *clock = seen.clone();
+        return true;
+    }
+    let merged = clock.merge(seen);
+    let joined = if rank(other) > rank(*state) {
+        other
     } else {
-        Some(Trit::Neg)
-    }
+        *state
+    };
+    let changed = joined != *state || merged != *clock;
+    *state = joined;
+    *clock = merged;
+    changed
 }
 
 /// Vector clock for tracking causal ordering in ternary distributed systems.
 ///
 /// Maps node IDs to monotonically increasing counters. Two vector clocks can
 /// be compared to determine happened-before, concurrent, or equal relationships.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VectorClock {
     pub counters: HashMap<NodeId, u64>,
 }
+
+/// A missing counter and a counter of zero are the same.
+impl PartialEq for VectorClock {
+    fn eq(&self, other: &Self) -> bool {
+        let covers = |a: &Self, b: &Self| a.counters.keys().all(|&k| a.get(k) == b.get(k));
+        covers(self, other) && covers(other, self)
+    }
+}
+
+impl Eq for VectorClock {}
 
 impl VectorClock {
     pub fn new() -> Self {
@@ -250,7 +264,7 @@ impl VectorClock {
 
     pub fn increment(&mut self, node_id: NodeId) -> u64 {
         let counter = self.counters.entry(node_id).or_insert(0);
-        *counter += 1;
+        *counter = counter.saturating_add(1);
         *counter
     }
 
@@ -344,7 +358,7 @@ impl PartitionDetector {
     }
 
     pub fn advance_round(&mut self) {
-        self.current_round += 1;
+        self.current_round = self.current_round.saturating_add(1);
     }
 
     pub fn is_alive(&self, node_id: NodeId) -> bool {
@@ -355,24 +369,31 @@ impl PartitionDetector {
     }
 
     pub fn alive_nodes(&self) -> Vec<NodeId> {
-        self.last_seen
+        let mut ids: Vec<NodeId> = self
+            .last_seen
             .keys()
             .filter(|&&id| self.is_alive(id))
             .copied()
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn partitioned_nodes(&self) -> Vec<NodeId> {
-        self.last_seen
+        let mut ids: Vec<NodeId> = self
+            .last_seen
             .keys()
             .filter(|&&id| !self.is_alive(id))
             .copied()
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn has_quorum(&self) -> bool {
-        let alive = self.alive_nodes().len();
-        alive * 2 > self.total_nodes
+        // More distinct senders than `total_nodes` means the count is wrong,
+        // so no majority can be claimed.
+        self.last_seen.len() <= self.total_nodes && self.alive_nodes().len() > self.total_nodes / 2
     }
 
     pub fn is_partitioned(&self) -> bool {
@@ -406,97 +427,122 @@ impl Vote {
     }
 }
 
-/// A Paxos-like consensus protocol for ternary votes.
+/// Single-decree Paxos rules applied to one in-memory table. There are no
+/// messages, persistence or crashes: the caller plays every role. Once
+/// [`Self::decide`] returns a value it never changes.
 ///
-/// Supports prepare/promise and accept/ack phases. A proposal is accepted
-/// when a quorum of acceptors responds. The final value is determined by
-/// summing the ternary votes: negative sum → Neg, positive sum → Pos, zero → Zero.
+/// To propose: [`Self::prepare`] a number, collect [`Self::promise`] from a
+/// majority, then [`Self::accept`]. A proposer must re-propose the value of the
+/// highest-numbered proposal already accepted among those that promised
+/// ([`Self::required_value`]); `accept` refuses anything else.
 #[derive(Debug, Clone)]
 pub struct ConsensusProtocol {
-    pub proposers: HashSet<NodeId>,
-    pub acceptors: HashSet<NodeId>,
-    pub learners: HashSet<NodeId>,
-    pub promised_proposal: HashMap<NodeId, u64>,
-    pub accepted_value: HashMap<NodeId, (u64, Vote)>,
-    pub proposal_counter: u64,
-    pub quorum_size: usize,
+    nodes: HashSet<NodeId>,
+    promised: HashMap<NodeId, u64>,
+    accepted: HashMap<NodeId, (u64, Vote)>,
+    promises: HashMap<u64, HashSet<NodeId>>,
+    reported: HashMap<u64, (u64, Vote)>,
+    /// The value of each proposal and everyone who has accepted it.
+    proposed: HashMap<u64, (Vote, HashSet<NodeId>)>,
+    chosen: Option<Vote>,
+    proposal_counter: u64,
 }
 
 impl ConsensusProtocol {
     pub fn new(nodes: &[NodeId]) -> Self {
-        let node_set: HashSet<NodeId> = nodes.iter().copied().collect();
-        let quorum_size = nodes.len() / 2 + 1;
         Self {
-            proposers: node_set.clone(),
-            acceptors: node_set.clone(),
-            learners: node_set,
-            promised_proposal: HashMap::new(),
-            accepted_value: HashMap::new(),
+            nodes: nodes.iter().copied().collect(),
+            promised: HashMap::new(),
+            accepted: HashMap::new(),
+            promises: HashMap::new(),
+            reported: HashMap::new(),
+            proposed: HashMap::new(),
+            chosen: None,
             proposal_counter: 0,
-            quorum_size,
         }
     }
 
+    /// A majority of the distinct nodes.
+    pub fn quorum_size(&self) -> usize {
+        self.nodes.len() / 2 + 1
+    }
+
+    /// A new proposal number, or 0 (refused) for an unknown proposer.
     pub fn prepare(&mut self, proposer: NodeId) -> u64 {
-        self.proposal_counter += 1;
-        let proposal_num = self.proposal_counter;
-        // Check if proposer can promise
-        if let Some(&promised) = self.promised_proposal.get(&proposer) {
-            if promised >= proposal_num {
-                return 0; // rejected
-            }
+        if !self.nodes.contains(&proposer) {
+            return 0;
         }
-        proposal_num
+        match self.proposal_counter.checked_add(1) {
+            Some(n) => {
+                self.proposal_counter = n;
+                n
+            }
+            None => 0,
+        }
     }
 
     pub fn promise(&mut self, acceptor: NodeId, proposal_num: u64) -> bool {
-        if let Some(&promised) = self.promised_proposal.get(&acceptor) {
-            if promised > proposal_num {
-                return false;
+        if proposal_num == 0
+            || !self.nodes.contains(&acceptor)
+            || self.promised.get(&acceptor) > Some(&proposal_num)
+        {
+            return false;
+        }
+        self.promised.insert(acceptor, proposal_num);
+        self.proposal_counter = self.proposal_counter.max(proposal_num);
+        self.promises
+            .entry(proposal_num)
+            .or_default()
+            .insert(acceptor);
+        // Fixed once the proposal has a value.
+        if !self.proposed.contains_key(&proposal_num) {
+            if let Some(&earlier) = self.accepted.get(&acceptor) {
+                let best = self.reported.entry(proposal_num).or_insert(earlier);
+                if earlier.0 > best.0 {
+                    *best = earlier;
+                }
             }
         }
-        self.promised_proposal.insert(acceptor, proposal_num);
         true
     }
 
+    /// The value this proposal is bound to, if any.
+    pub fn required_value(&self, proposal_num: u64) -> Option<Vote> {
+        self.proposed
+            .get(&proposal_num)
+            .map(|p| p.0)
+            .or_else(|| self.reported.get(&proposal_num).map(|r| r.1))
+    }
+
+    /// Refused without a majority of promises for the number, after a higher
+    /// promise, or with a value other than [`Self::required_value`].
     pub fn accept(&mut self, acceptor: NodeId, proposal_num: u64, value: Vote) -> bool {
-        if let Some(&promised) = self.promised_proposal.get(&acceptor) {
-            if promised > proposal_num {
-                return false;
-            }
+        let quorum = self.quorum_size();
+        if !self.nodes.contains(&acceptor)
+            || self.promises.get(&proposal_num).map_or(0, HashSet::len) < quorum
+            || self.promised.get(&acceptor) > Some(&proposal_num)
+            || self
+                .required_value(proposal_num)
+                .is_some_and(|v| v != value)
+        {
+            return false;
         }
-        self.accepted_value.insert(acceptor, (proposal_num, value));
+        self.promised.insert(acceptor, proposal_num);
+        self.accepted.insert(acceptor, (proposal_num, value));
+        // An acceptance counts even if the acceptor later moves on.
+        let (_, voters) = self
+            .proposed
+            .entry(proposal_num)
+            .or_insert_with(|| (value, HashSet::new()));
+        voters.insert(acceptor);
+        if voters.len() >= quorum {
+            self.chosen.get_or_insert(value);
+        }
         true
     }
 
     pub fn decide(&self) -> Option<Vote> {
-        // Group all accepted values by their proposal number. A value is *chosen*
-        // when a quorum of acceptors accept the SAME proposal number.
-        let mut proposal_counts: HashMap<u64, Vec<Vote>> = HashMap::new();
-        for (num, vote) in self.accepted_value.values() {
-            proposal_counts.entry(*num).or_default().push(*vote);
-        }
-
-        // Among proposals that actually reached a quorum, pick the highest number.
-        // Using the absolute max proposal number is wrong: a newer proposal that
-        // never reached quorum must not mask an earlier, already-chosen value.
-        let chosen_votes = proposal_counts
-            .into_iter()
-            .filter(|(_, votes)| votes.len() >= self.quorum_size)
-            .max_by_key(|(num, _)| *num)
-            .map(|(_, votes)| votes)?;
-
-        let sum: i32 = chosen_votes
-            .iter()
-            .map(|v| v.to_trit().to_i8() as i32)
-            .sum();
-        if sum < 0 {
-            Some(Vote::Negative)
-        } else if sum > 0 {
-            Some(Vote::Positive)
-        } else {
-            Some(Vote::Abstain)
-        }
+        self.chosen
     }
 }
 
@@ -520,92 +566,40 @@ impl AntiEntropySync {
         self.nodes.insert(node.id, node);
     }
 
-    /// Synchronize two nodes. Returns true if any state was changed.
-    pub fn sync_pair(&mut self, node_a: NodeId, node_b: NodeId) -> bool {
-        let (state_a, vc_a, peers_a) = {
-            let a = self.nodes.get(&node_a).unwrap();
-            (a.state, a.vector_clock.clone(), a.peers.clone())
-        };
-        let (state_b, vc_b, peers_b) = {
-            let b = self.nodes.get(&node_b).unwrap();
-            (b.state, b.vector_clock.clone(), b.peers.clone())
-        };
-
-        let mut changed = false;
-
-        if vc_a.happened_before(&vc_b) {
-            // A is behind, adopt B's state
-            if let Some(a) = self.nodes.get_mut(&node_a) {
-                if a.state != state_b {
-                    a.state = state_b;
-                    a.vector_clock = vc_a.merge(&vc_b);
-                    a.vector_clock.increment(node_a);
-                    changed = true;
-                }
-            }
-        } else if vc_b.happened_before(&vc_a) {
-            // B is behind, adopt A's state
-            if let Some(b) = self.nodes.get_mut(&node_b) {
-                if b.state != state_a {
-                    b.state = state_a;
-                    b.vector_clock = vc_b.merge(&vc_a);
-                    b.vector_clock.increment(node_b);
-                    changed = true;
-                }
-            }
-        } else if vc_a.is_concurrent(&vc_b) {
-            // Concurrent — merge by dominant trit
-            let merged = dominant_trit(&[state_a, state_b]).unwrap_or(Trit::Zero);
-            let merged_vc = vc_a.merge(&vc_b);
-            if let Some(a) = self.nodes.get_mut(&node_a) {
-                if a.state != merged {
-                    a.state = merged;
-                    a.vector_clock = merged_vc.clone();
-                    a.vector_clock.increment(node_a);
-                    changed = true;
-                }
-            }
-            if let Some(b) = self.nodes.get_mut(&node_b) {
-                if b.state != merged {
-                    b.state = merged;
-                    b.vector_clock = merged_vc;
-                    b.vector_clock.increment(node_b);
-                    changed = true;
-                }
-            }
+    /// Merges the two nodes by the gossip rule and shares their peer lists.
+    /// `None` if either node is unknown; otherwise whether a state or clock
+    /// changed. A dead node is left alone.
+    pub fn sync_pair(&mut self, node_a: NodeId, node_b: NodeId) -> Option<bool> {
+        let mut a = self.nodes.get(&node_a)?.clone();
+        let mut b = self.nodes.get(&node_b)?.clone();
+        if node_a == node_b || !a.is_alive || !b.is_alive {
+            return Some(false);
         }
-
-        // Also sync peer lists
-        if let Some(a) = self.nodes.get_mut(&node_a) {
-            for p in &peers_b {
-                a.peers.insert(*p);
-            }
+        let mut changed = absorb(&mut a.state, &mut a.vector_clock, b.state, &b.vector_clock);
+        changed |= absorb(&mut b.state, &mut b.vector_clock, a.state, &a.vector_clock);
+        let peers: Vec<NodeId> = a.peers.union(&b.peers).copied().collect();
+        for p in peers {
+            a.add_peer(p);
+            b.add_peer(p);
         }
-        if let Some(b) = self.nodes.get_mut(&node_b) {
-            for p in &peers_a {
-                b.peers.insert(*p);
-            }
-        }
-
-        changed
+        self.nodes.insert(node_a, a);
+        self.nodes.insert(node_b, b);
+        Some(changed)
     }
 
-    /// Run full anti-entropy: every pair of connected nodes synchronizes.
+    /// One pass over connected pairs; returns how many pairs changed. One pass
+    /// may not bring all nodes into agreement.
     pub fn sync_all(&mut self) -> u32 {
-        let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let mut node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        node_ids.sort_unstable();
         let mut changes = 0u32;
 
-        for i in 0..node_ids.len() {
-            for j in (i + 1)..node_ids.len() {
-                let a_id = node_ids[i];
-                let b_id = node_ids[j];
-                let connected = {
-                    let a = self.nodes.get(&a_id).unwrap();
-                    let b = self.nodes.get(&b_id).unwrap();
-                    a.peers.contains(&b_id) || b.peers.contains(&a_id)
-                };
-                if connected && self.sync_pair(a_id, b_id) {
-                    changes += 1;
+        for (i, &a_id) in node_ids.iter().enumerate() {
+            for &b_id in &node_ids[i + 1..] {
+                let connected = self.nodes[&a_id].peers.contains(&b_id)
+                    || self.nodes[&b_id].peers.contains(&a_id);
+                if connected && self.sync_pair(a_id, b_id) == Some(true) {
+                    changes = changes.saturating_add(1);
                 }
             }
         }
@@ -751,7 +745,7 @@ mod tests {
         gossip.add_node(n1);
         gossip.add_node(n2);
         let rounds = gossip.run_until_converged(10);
-        assert_eq!(rounds, 1);
+        assert_eq!(rounds, Some(1));
         assert!(gossip.is_converged());
     }
 
@@ -867,13 +861,12 @@ mod tests {
     #[test]
     fn test_consensus_negative_decision() {
         let mut cp = ConsensusProtocol::new(&[1, 2, 3]);
-        let proposal = cp.prepare(1);
-        cp.promise(1, proposal);
-        cp.promise(2, proposal);
-        cp.promise(3, proposal);
-        cp.accept(1, proposal, Vote::Negative);
-        cp.accept(2, proposal, Vote::Negative);
-        cp.accept(3, proposal, Vote::Abstain);
+        let p = cp.prepare(1);
+        cp.promise(1, p);
+        cp.promise(2, p);
+        assert!(cp.accept(1, p, Vote::Negative));
+        assert!(!cp.accept(2, p, Vote::Abstain));
+        assert!(cp.accept(2, p, Vote::Negative));
         assert_eq!(cp.decide(), Some(Vote::Negative));
     }
 
@@ -921,29 +914,12 @@ mod tests {
 
     #[test]
     fn test_consensus_accept_rejects_below_promise() {
-        // accept() must reject a proposal numbered below the acceptor's
-        // last promise.
         let mut cp = ConsensusProtocol::new(&[1, 2, 3]);
         cp.promise(1, 5);
+        assert!(!cp.accept(1, 5, Vote::Positive)); // no majority of promises
+        cp.promise(2, 5);
         assert!(!cp.accept(1, 3, Vote::Positive)); // below promise
-        assert!(cp.accept(1, 5, Vote::Positive)); // equal to promise
-        assert!(cp.accept(1, 9, Vote::Positive)); // above promise
-    }
-
-    #[test]
-    fn test_consensus_mixed_votes_sum_to_abstain() {
-        // Equal Pos and Neg votes within a chosen quorum sum to 0 => Abstain.
-        let mut cp = ConsensusProtocol::new(&[1, 2, 3, 4]); // quorum = 3
-        let p = cp.prepare(1);
-        for i in 1..=4 {
-            cp.promise(i, p);
-        }
-        cp.accept(1, p, Vote::Positive);
-        cp.accept(2, p, Vote::Negative);
-        cp.accept(3, p, Vote::Positive);
-        cp.accept(4, p, Vote::Negative);
-        // 2 Pos + 2 Neg => sum 0 => Abstain.
-        assert_eq!(cp.decide(), Some(Vote::Abstain));
+        assert!(cp.accept(1, 5, Vote::Positive));
     }
 
     #[test]
@@ -961,13 +937,13 @@ mod tests {
         sync.add_node(n2);
 
         let changed = sync.sync_pair(1, 2);
-        assert!(changed, "sync_pair should report a change");
+        assert_eq!(changed, Some(true), "sync_pair should report a change");
 
         // n1 (behind) adopts n2's state; n2 (ahead) is unchanged.
         assert_eq!(sync.nodes.get(&1).unwrap().state, Trit::Neg);
         assert_eq!(sync.nodes.get(&2).unwrap().state, Trit::Neg);
-        // n1's clock must have advanced past its previously-empty state.
-        assert!(sync.nodes.get(&1).unwrap().vector_clock.get(1) >= 1);
+        // Copying a state is not a new event.
+        assert_eq!(sync.nodes[&1].vector_clock, sync.nodes[&2].vector_clock);
         assert!(sync.nodes.get(&1).unwrap().vector_clock.get(2) >= 1);
     }
 
@@ -985,7 +961,7 @@ mod tests {
         sync.add_node(n1);
         sync.add_node(n2);
 
-        // dominant_trit([Pos, Neg]) ties toward Pos.
+        // Pos wins a tie.
         sync.sync_pair(1, 2);
         assert_eq!(sync.nodes.get(&1).unwrap().state, Trit::Pos);
         assert_eq!(sync.nodes.get(&2).unwrap().state, Trit::Pos);
@@ -1006,7 +982,7 @@ mod tests {
         sync.add_node(n2);
 
         let changed = sync.sync_pair(1, 2);
-        assert!(!changed);
+        assert_eq!(changed, Some(false));
     }
 
     #[test]
@@ -1020,16 +996,97 @@ mod tests {
     }
 
     #[test]
-    fn test_dominant_trit() {
-        assert_eq!(
-            dominant_trit(&[Trit::Pos, Trit::Pos, Trit::Neg]),
-            Some(Trit::Pos)
-        );
-        assert_eq!(
-            dominant_trit(&[Trit::Neg, Trit::Neg, Trit::Pos]),
-            Some(Trit::Neg)
-        );
-        assert_eq!(dominant_trit(&[Trit::Zero, Trit::Zero]), None);
-        assert_eq!(dominant_trit(&[]), None);
+    fn a_decision_never_changes() {
+        let mut c = ConsensusProtocol::new(&[1, 2, 3]);
+        let n = c.prepare(1);
+        for a in 1..=3 {
+            c.promise(a, n);
+        }
+        for a in 1..=3 {
+            assert!(c.accept(a, n, Vote::Positive));
+        }
+        let m = c.prepare(2);
+        for a in 1..=3 {
+            c.promise(a, m);
+        }
+        assert!(!c.accept(1, m, Vote::Negative));
+        assert_eq!(c.decide(), Some(Vote::Positive));
+    }
+
+    fn rng(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |m| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % m
+        }
+    }
+
+    /// Random schedules, with agreement checked by the test's own tally.
+    #[test]
+    fn random_schedules_choose_one_value() {
+        let votes = [Vote::Negative, Vote::Abstain, Vote::Positive];
+        let mut rnd = rng(3);
+        let mut decided_runs = 0;
+        for _ in 0..3000 {
+            let mut c = ConsensusProtocol::new(&[0, 1, 2, 3, 4]);
+            let mut taken: HashMap<u64, (Vote, HashSet<u64>)> = HashMap::new();
+            let mut chosen = None;
+            for _ in 0..80 {
+                let (a, n) = (rnd(5), 1 + rnd(4));
+                if rnd(2) == 0 {
+                    c.promise(a, n);
+                    continue;
+                }
+                let v = c.required_value(n).unwrap_or(votes[rnd(3) as usize]);
+                if c.accept(a, n, v) {
+                    let t = taken.entry(n).or_insert((v, HashSet::new()));
+                    assert_eq!(t.0, v);
+                    t.1.insert(a);
+                    if t.1.len() >= 3 {
+                        assert_eq!(*chosen.get_or_insert(v), v);
+                    }
+                }
+                assert_eq!(c.decide(), chosen);
+            }
+            decided_runs += u32::from(chosen.is_some());
+        }
+        assert!(decided_runs > 100, "{decided_runs}");
+    }
+
+    #[test]
+    fn gossip_converges_on_random_connected_graphs() {
+        let trits = [Trit::Neg, Trit::Zero, Trit::Pos];
+        let mut rnd = rng(11);
+        for _ in 0..500 {
+            let n = 2 + rnd(6);
+            let mut g = GossipProtocol::new();
+            for i in 0..n {
+                let mut node = TernaryNode::with_state(i, trits[rnd(3) as usize]);
+                node.add_peer((i + 1) % n); // a ring connects everyone
+                node.add_peer(rnd(n));
+                if rnd(2) == 0 {
+                    node.set_state(trits[rnd(3) as usize]);
+                }
+                g.add_node(node);
+            }
+            assert!(g.run_until_converged(200).is_some());
+            // A later Zero must reach everyone.
+            g.nodes.get_mut(&0).unwrap().set_state(Trit::Zero);
+            assert!(g.run_until_converged(200).is_some());
+            assert!(g.nodes.values().all(|x| x.state == Trit::Zero));
+        }
+    }
+
+    #[test]
+    fn equal_clocks_still_sync_and_impossible_input_is_not_a_pass() {
+        let mut s = AntiEntropySync::new();
+        s.add_node(TernaryNode::with_state(1, Trit::Pos));
+        s.add_node(TernaryNode::with_state(2, Trit::Neg));
+        assert_eq!(s.sync_pair(1, 2), Some(true));
+        assert_eq!(s.nodes[&1].state, s.nodes[&2].state);
+        assert_eq!(s.sync_pair(1, 9), None);
+
+        let mut pd = PartitionDetector::new(0, 1);
+        pd.heartbeat(1);
+        assert!(!pd.has_quorum());
     }
 }
